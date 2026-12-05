@@ -21,6 +21,7 @@ from .const import (
     ATTR_OUR_PHOTO_COUNT,
     ATTR_OUR_PLAYGROUND_RATING,
     ATTR_OUR_SCENERY_RATING,
+    ATTR_OUR_VISIT_COUNT,
     ATTR_OUR_VISIT_DATE,
     ATTR_OUR_WILDLIFE_RATING,
     ATTR_PLACE_ID,
@@ -128,6 +129,7 @@ class ParkGeolocationEvent(CoordinatorEntity[ParkVisitsCoordinator], Geolocation
             ATTR_OUR_DISLIKED: park.our_disliked,
             ATTR_OUR_PHOTO_COUNT: park.our_photo_count,
             ATTR_OUR_VISIT_DATE: park.our_visit_date,
+            ATTR_OUR_VISIT_COUNT: park.our_visit_count,
             # Lets the card badge it and offer to remove it again.
             ATTR_MANUALLY_ADDED: park.manually_added,
         }

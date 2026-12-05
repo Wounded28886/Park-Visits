@@ -239,6 +239,37 @@ async def main() -> None:
     })
     ok(status == 400, "a malformed date is refused by the service schema")
 
+    # ---------------- repeat visits ----------------
+    section("repeat visits")
+    status, body = await post_json("/api/services/park_visits/rate_park", {
+        "place_id": "park_a", "visit_date": "2026-11-02", "visit_id": "b0b0b0b0b0b0",
+        "person_ratings": {"kids": 10}, "note": "Second time, even better",
+    })
+    ok(status == 200, f"a second visit to the same park is accepted ({body})")
+    status, states = await get_json("/api/states")
+    again = next(s for s in states if s["attributes"].get("place_id") == "park_a")["attributes"]
+    ok(again["our_visit_count"] == 2, f"the park has two visits ({again['our_visit_count']})")
+    ok(again["our_visit_date"] == "2026-11-02" and again["our_note"] == "Second time, even better",
+       "the entity describes the latest visit")
+
+    # Same date and no id: edits that day's visit rather than adding a third.
+    status, _ = await post_json("/api/services/park_visits/rate_park", {
+        "place_id": "park_a", "visit_date": "2026-09-20",
+        "person_ratings": {"kids": 9, "mum": 8}, "note": "Ducks everywhere",
+        "playground_rating": 7, "liked": "The big slide",
+    })
+    status, details = await get_json("/api/park_visits/details/park_a")
+    visits = details.get("our_visits") or []
+    ok([v["visit_date"] for v in visits] == ["2026-11-02", "2026-09-20"],
+       f"details list both visits, newest first ({[v['visit_date'] for v in visits]})")
+    first_visit = next((v for v in visits if v["visit_date"] == "2026-09-20"), {})
+    ok(first_visit.get("note") == "Ducks everywhere" and first_visit.get("id"),
+       "the earlier visit keeps its own review and has an id")
+    status, _ = await post_json("/api/services/park_visits/rate_park", {
+        "place_id": "park_a", "visit_date": "2026-09-20", "visit_id": "NOT-HEX",
+    })
+    ok(status == 400, "a malformed visit_id is refused")
+
     # ---------------- park details ----------------
     section("details")
     status, details = await get_json("/api/park_visits/details/park_a")
@@ -280,9 +311,13 @@ async def main() -> None:
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
     form = FormData()
     form.add_field("photo", png, filename="swing.png", content_type="image/png")
-    res = await client.post("/api/park_visits/upload/park_a", data=form)
+    res = await client.post(
+        f"/api/park_visits/upload/park_a?visit_id={first_visit.get('id')}", data=form
+    )
     ok(res.status in (200, 201), f"photo upload accepted ({res.status}: {await res.text()})")
     uploaded = (await res.json()).get("filename") if res.status == 200 else None
+    res = await client.post("/api/park_visits/upload/park_a?visit_id=../x", data=FormData())
+    ok(res.status == 400, f"a malformed visit_id on upload is refused ({res.status})")
 
     bad = FormData()
     bad.add_field("photo", b"not an image", filename="x.txt", content_type="text/plain")
@@ -296,6 +331,9 @@ async def main() -> None:
     entry = next((p for p in gallery["parks"] if p["place_id"] == "park_a"), None)
     ok(entry and uploaded in entry["photos"],
        f"the gallery lists the uploaded photo ({entry and entry.get('photos')})")
+    dated = {v["visit_date"]: v["photos"] for v in (entry or {}).get("visits", [])}
+    ok(dated.get("2026-09-20") == [uploaded] and dated.get("2026-11-02") == [],
+       f"the photo sits under the visit it was uploaded to, so it carries that date ({dated})")
 
     res = await client.get(f"/api/park_visits/photo/park_a/{uploaded}")
     ok(res.status == 200 and (await res.read()).startswith(b"\x89PNG"), "the photo itself is served back")
@@ -312,6 +350,14 @@ async def main() -> None:
     status, states = await get_json("/api/states")
     shot = next(s for s in states if s["attributes"].get("place_id") == "park_a")
     ok(shot["attributes"]["our_photo_count"] == 0, "photo deleted")
+
+    status, _ = await post_json("/api/services/park_visits/delete_review", {
+        "place_id": "park_a", "visit_id": "b0b0b0b0b0b0",
+    })
+    status, states = await get_json("/api/states")
+    left = next(s for s in states if s["attributes"].get("place_id") == "park_a")["attributes"]
+    ok(left["our_visit_count"] == 1 and left["our_visit_date"] == "2026-09-20",
+       f"deleting one visit leaves the other ({left['our_visit_count']}, {left['our_visit_date']})")
 
     # ---------------- persistence ----------------
     section("persistence")
@@ -399,6 +445,30 @@ async def main() -> None:
     server_app.DATA_DIR = data_dir
     server_app.SETTINGS_FILE = Path(data_dir) / "settings.json"
     shutil.rmtree(loc_dir, ignore_errors=True)
+
+    # ---------------- reviews saved before repeat visits ----------------
+    section("older review files")
+    from custom_components.park_visits.storage import ParkReviewStore
+
+    legacy_dir = tempfile.mkdtemp(prefix="park-visits-legacy-")
+    legacy_hass = ha_compat.HomeAssistant(legacy_dir)
+    legacy = ParkReviewStore(legacy_hass, "old")
+    await legacy._store.async_save({
+        "park_x": {"person_ratings": {"kids": 7}, "visit_date": "2025-05-01",
+                   "photos": ["a" * 32 + ".jpg"], "park_name": "Southbank"},
+    })
+    await legacy.async_load()
+    old = legacy.get("park_x")
+    ok(old and old.visit_date == "2025-05-01" and old.id and old.photos == ["a" * 32 + ".jpg"],
+       "a review saved before repeat visits loads as the park's one visit")
+    await legacy.async_set_review("park_x", {"kids": 9}, "2026-01-10")
+    ok(legacy.visit_count("park_x") == 2 and legacy.get("park_x").visit_date == "2026-01-10",
+       "and a new date adds a second visit beside it")
+    reloaded = ParkReviewStore(legacy_hass, "old")
+    await reloaded.async_load()
+    ok([r.visit_date for r in reloaded.visits("park_x")] == ["2026-01-10", "2025-05-01"],
+       "both visits survive a reload in the new format")
+    shutil.rmtree(legacy_dir, ignore_errors=True)
 
     # ---------------- the page ----------------
     section("page")

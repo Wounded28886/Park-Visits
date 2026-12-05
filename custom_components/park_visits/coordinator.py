@@ -84,6 +84,9 @@ class RankedPark:
     our_visit_date: str | None
     # Defaulted so a park list cached by an earlier version still loads.
     manually_added: bool = False
+    # How many dated visits we've made; the our_* fields above describe the
+    # latest of them.
+    our_visit_count: int = 0
 
 
 def _tile_centers(
@@ -325,8 +328,11 @@ class ParkVisitsCoordinator(DataUpdateCoordinator[list[RankedPark]]):
             "our_note": review.note if review else "",
             "our_liked": review.liked if review else "",
             "our_disliked": review.disliked if review else "",
-            "our_photo_count": len(review.photos) if review else 0,
+            # Across every visit, not just the latest: the gallery reloads
+            # when this total moves.
+            "our_photo_count": self.reviews.photo_count(place_id),
             "our_visit_date": (review.visit_date or None) if review else None,
+            "our_visit_count": self.reviews.visit_count(place_id),
         }
 
     def _merge_manual(self, fetched: list[RankedPark]) -> list[RankedPark]:
@@ -534,6 +540,7 @@ class ParkVisitsCoordinator(DataUpdateCoordinator[list[RankedPark]]):
             "our_note": latest.note,
             "our_photo_count": len(latest.photos),
             "visit_date": latest.visit_date,
+            "visit_count": self.reviews.visit_count(latest_id),
             "rating": park.rating if park else None,
             "distance_km": park.distance_km if park else None,
             "still_tracked": park is not None,
@@ -560,8 +567,9 @@ class ParkVisitsCoordinator(DataUpdateCoordinator[list[RankedPark]]):
         note: str = "",
         liked: str = "",
         disliked: str = "",
+        visit_id: str | None = None,
     ) -> None:
-        """Record a review locally and refresh entities without hitting the API."""
+        """Record a visit locally and refresh entities without hitting the API."""
         await self.reviews.async_set_review(
             place_id,
             person_ratings,
@@ -575,6 +583,7 @@ class ParkVisitsCoordinator(DataUpdateCoordinator[list[RankedPark]]):
             disliked=disliked,
             note=note,
             park_name=self.park_name(place_id),
+            visit_id=visit_id,
         )
         # Reviewing the park that was queued up means we've been — so it stops
         # being "next". Leaving it there would show a park as both the last
@@ -584,9 +593,11 @@ class ParkVisitsCoordinator(DataUpdateCoordinator[list[RankedPark]]):
             await self.plan.async_clear_next()
         await self.async_refresh_reviews()
 
-    async def async_delete_review(self, place_id: str) -> list[str]:
-        """Drop a review and report its photo filenames so they can be deleted."""
-        filenames = await self.reviews.async_delete_review(place_id)
+    async def async_delete_review(
+        self, place_id: str, visit_id: str | None = None
+    ) -> list[str]:
+        """Drop one visit (or all of them) and report the photo filenames to delete."""
+        filenames = await self.reviews.async_delete_review(place_id, visit_id)
         await self.async_refresh_reviews()
         return filenames
 

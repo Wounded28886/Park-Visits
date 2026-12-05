@@ -62,6 +62,9 @@ ATTR_OUR_PARKING_RATING = "our_parking_rating"
 ATTR_OUR_OVERALL_RATING = "our_overall_rating"
 ATTR_OUR_NOTE = "our_note"
 ATTR_OUR_VISIT_DATE = "our_visit_date"
+# Parks can be visited more than once; the our_* ratings above describe the
+# latest visit, and this says how many there have been.
+ATTR_OUR_VISIT_COUNT = "our_visit_count"
 
 # park_visits.rate_park service
 SERVICE_RATE_PARK = "rate_park"
@@ -81,6 +84,8 @@ SERVICE_ATTR_VISIT_DATE = "visit_date"
 SERVICE_ATTR_NOTE = "note"
 SERVICE_ATTR_LIKED = "liked"
 SERVICE_ATTR_DISLIKED = "disliked"
+# Picks which visit rate_park/delete_review act on when a park has several.
+SERVICE_ATTR_VISIT_ID = "visit_id"
 MIN_OUR_RATING = 0
 MAX_OUR_RATING = 10
 

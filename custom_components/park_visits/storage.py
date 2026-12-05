@@ -11,6 +11,7 @@ base64 photos would bloat it badly.
 """
 from __future__ import annotations
 
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -64,6 +65,9 @@ class Review:
     # only thing a review actually requires.
     visit_date: str = ""
     park_name: str = ""
+    # Tells repeat visits to the same park apart. Records from before repeat
+    # visits existed have none; the store gives them one on load.
+    id: str = ""
 
     @property
     def overall_rating(self) -> float | None:
@@ -124,33 +128,89 @@ class Review:
             photos=list(data.get("photos", [])),
             visit_date=visit_date,
             park_name=data.get("park_name", ""),
+            id=data.get("id", ""),
         )
 
 
 class ParkReviewStore:
-    """Loads/saves {place_id: Review} to a per-entry HA storage file."""
+    """Loads/saves every park's visits to a per-entry HA storage file.
+
+    A park can be visited more than once, so each place_id maps to a list of
+    visits, each a full Review with its own id, date, ratings and photos.
+    ``get``/``all_reviews`` still hand back a single Review per park, the
+    latest visit, because that is what the entities and the table show.
+
+    Stored as {place_id: {"visits": [review, ...]}}. Files written before
+    repeat visits existed hold {place_id: review}; those load as a park with
+    one visit.
+    """
 
     def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
         self._store: Store = Store(
             hass, STORAGE_VERSION, STORAGE_KEY_TEMPLATE.format(entry_id=entry_id)
         )
-        self._reviews: dict[str, Review] = {}
+        self._visits: dict[str, list[Review]] = {}
 
     async def async_load(self) -> None:
         """Load reviews from disk (call once during entry setup)."""
         raw: dict[str, Any] | None = await self._store.async_load()
-        if raw:
-            self._reviews = {
-                place_id: Review.from_dict(data) for place_id, data in raw.items()
-            }
+        if not raw:
+            return
+        for place_id, data in raw.items():
+            if not isinstance(data, dict):
+                continue
+            records = data["visits"] if isinstance(data.get("visits"), list) else [data]
+            visits = []
+            for record in records:
+                review = Review.from_dict(record)
+                if not review.id:
+                    review.id = new_visit_id()
+                visits.append(review)
+            if visits:
+                self._visits[place_id] = visits
 
     def get(self, place_id: str) -> Review | None:
-        """Return the stored review for a park, if any."""
-        return self._reviews.get(place_id)
+        """The park's latest visit, if it has any."""
+        return _latest(self._visits.get(place_id) or [])
+
+    def visits(self, place_id: str) -> list[Review]:
+        """Every visit to a park, newest first (undated stubs last)."""
+        return sorted(
+            self._visits.get(place_id) or [],
+            key=lambda r: r.visit_date or "",
+            reverse=True,
+        )
+
+    def photo_count(self, place_id: str) -> int:
+        """Uploaded photos across every visit to a park."""
+        return sum(len(r.photos) for r in self._visits.get(place_id) or [])
+
+    def visit_count(self, place_id: str) -> int:
+        """Visits with a date, i.e. ones that actually happened."""
+        return sum(1 for r in self._visits.get(place_id) or [] if r.visit_date)
+
+    def all_photos(self, place_id: str) -> list[str]:
+        """Every uploaded photo for a park, newest visit first."""
+        return [name for review in self.visits(place_id) for name in review.photos]
 
     def all_reviews(self) -> dict[str, Review]:
-        """Return all stored reviews, keyed by place_id."""
-        return dict(self._reviews)
+        """The latest visit of every park that has one, keyed by place_id."""
+        return {
+            place_id: latest
+            for place_id, visits in self._visits.items()
+            if (latest := _latest(visits)) is not None
+        }
+
+    def all_visits(self) -> dict[str, list[Review]]:
+        """Every park's visits, newest first."""
+        return {place_id: self.visits(place_id) for place_id in self._visits}
+
+    def _find(self, place_id: str, visit_id: str | None) -> Review | None:
+        if not visit_id:
+            return None
+        return next(
+            (r for r in self._visits.get(place_id) or [] if r.id == visit_id), None
+        )
 
     async def async_set_review(
         self,
@@ -167,56 +227,94 @@ class ParkReviewStore:
         note: str = "",
         photos: list[str] | None = None,
         park_name: str = "",
+        visit_id: str | None = None,
     ) -> Review:
-        """Record (or overwrite) a review for a park and persist it.
+        """Record a visit to a park, or rewrite one, and persist it.
 
-        Photos default to whatever is already stored rather than being
+        Which visit is written:
+        - ``visit_id`` naming an existing visit: that visit is edited.
+        - Otherwise, with no ``visit_id``, a visit on the same date is edited,
+          so calling the service twice for one day doesn't make two visits.
+        - Otherwise a new visit is added, under ``visit_id`` if one was given
+          (the card picks the id so it can upload photos to it straight
+          after). A dateless stub, left by a photo uploaded before any review
+          existed, becomes this visit rather than lingering beside it.
+
+        Photos default to whatever the visit already holds rather than being
         cleared, so editing a review from a form that didn't re-upload the
         images doesn't silently drop them.
         """
-        existing = self._reviews.get(place_id)
-        review = Review(
-            person_ratings=dict(person_ratings or {}),
-            playground_rating=playground_rating,
-            scenery_rating=scenery_rating,
-            wildlife_rating=wildlife_rating,
-            facilities_rating=facilities_rating,
-            parking_rating=parking_rating,
-            liked=liked,
-            disliked=disliked,
-            note=note,
-            photos=list(photos) if photos is not None else (existing.photos if existing else []),
-            visit_date=visit_date,
-            park_name=park_name or (existing.park_name if existing else ""),
-        )
-        self._reviews[place_id] = review
+        visits = self._visits.setdefault(place_id, [])
+        existing = self._find(place_id, visit_id)
+        if existing is None and not visit_id:
+            existing = next((r for r in visits if r.visit_date == visit_date), None)
+        if existing is None:
+            existing = next((r for r in visits if not r.visit_date), None)
+            if existing is not None and visit_id:
+                existing.id = visit_id
+
+        if existing is None:
+            existing = Review(id=visit_id or new_visit_id())
+            visits.append(existing)
+
+        existing.person_ratings = dict(person_ratings or {})
+        existing.playground_rating = playground_rating
+        existing.scenery_rating = scenery_rating
+        existing.wildlife_rating = wildlife_rating
+        existing.facilities_rating = facilities_rating
+        existing.parking_rating = parking_rating
+        existing.liked = liked
+        existing.disliked = disliked
+        existing.note = note
+        if photos is not None:
+            existing.photos = list(photos)
+        existing.visit_date = visit_date
+        existing.park_name = park_name or existing.park_name or _park_name(visits)
         await self._async_save()
-        return review
+        return existing
 
-    async def async_delete_review(self, place_id: str) -> list[str]:
-        """Forget a park's review entirely, returning the photo filenames.
+    async def async_delete_review(
+        self, place_id: str, visit_id: str | None = None
+    ) -> list[str]:
+        """Forget one visit, or with no ``visit_id`` every visit to a park.
 
-        The caller deletes the files: this store only ever tracks names.
+        Returns the photo filenames that belonged to what was removed; the
+        caller deletes the files, since this store only ever tracks names.
         """
-        review = self._reviews.pop(place_id, None)
-        if review is None:
+        visits = self._visits.get(place_id)
+        if not visits:
             return []
+        if visit_id:
+            target = self._find(place_id, visit_id)
+            if target is None:
+                return []
+            visits.remove(target)
+            removed = [target]
+            if not visits:
+                self._visits.pop(place_id)
+        else:
+            removed = self._visits.pop(place_id)
         await self._async_save()
-        return list(review.photos)
+        return [name for review in removed for name in review.photos]
 
     async def async_add_photo(
-        self, place_id: str, filename: str, park_name: str = ""
+        self,
+        place_id: str,
+        filename: str,
+        park_name: str = "",
+        visit_id: str | None = None,
     ) -> Review:
-        """Attach an uploaded photo to a park, creating a stub review if needed.
+        """Attach an uploaded photo to a visit, creating a stub if needed.
 
-        A photo can be uploaded before the rating is submitted (the form
-        uploads as soon as a file is picked), so this must not require an
-        existing review.
+        The photo goes to the named visit, else the latest one. With no visit
+        at all yet (a photo uploaded before the rating was submitted) an
+        undated stub visit holds it until a review is written.
         """
-        review = self._reviews.get(place_id)
+        visits = self._visits.setdefault(place_id, [])
+        review = self._find(place_id, visit_id) or _latest(visits)
         if review is None:
-            review = Review(park_name=park_name)
-            self._reviews[place_id] = review
+            review = Review(id=visit_id or new_visit_id(), park_name=park_name)
+            visits.append(review)
         elif park_name and not review.park_name:
             review.park_name = park_name
         if filename not in review.photos:
@@ -225,16 +323,47 @@ class ParkReviewStore:
         return review
 
     async def async_remove_photo(self, place_id: str, filename: str) -> None:
-        """Detach a photo from a park's review."""
-        review = self._reviews.get(place_id)
-        if review and filename in review.photos:
-            review.photos.remove(filename)
-            await self._async_save()
+        """Detach a photo from whichever visit holds it."""
+        visits = self._visits.get(place_id) or []
+        for review in visits:
+            if filename in review.photos:
+                review.photos.remove(filename)
+                # A stub only existed to hold photos; with none left it's noise.
+                if not review.visit_date and not review.photos:
+                    visits.remove(review)
+                    if not visits:
+                        self._visits.pop(place_id, None)
+                await self._async_save()
+                return
 
     async def _async_save(self) -> None:
         await self._store.async_save(
-            {place_id: asdict(r) for place_id, r in self._reviews.items()}
+            {
+                place_id: {"visits": [asdict(r) for r in visits]}
+                for place_id, visits in self._visits.items()
+            }
         )
+
+
+def new_visit_id() -> str:
+    """A short random id for a visit."""
+    return uuid.uuid4().hex[:12]
+
+
+def _latest(visits: list[Review]) -> Review | None:
+    """The most recent visit: latest date wins, and dated beats undated.
+
+    Ties keep the one added last, so two visits on one day show the newer.
+    """
+    best = None
+    for review in visits:
+        if best is None or (review.visit_date or "") >= (best.visit_date or ""):
+            best = review
+    return best
+
+
+def _park_name(visits: list[Review]) -> str:
+    return next((r.park_name for r in visits if r.park_name), "")
 
 
 class ParkPlanStore:

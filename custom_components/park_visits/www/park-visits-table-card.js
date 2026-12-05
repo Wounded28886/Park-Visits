@@ -75,6 +75,35 @@ function todayLocalDate() {
   return local.toISOString().slice(0, 10);
 }
 
+// A fresh id for a visit about to be written. The card picks it, rather
+// than the server, so photos can be uploaded to the new visit straight after
+// the review is saved. Matches the service schema: lowercase hex.
+function newVisitId() {
+  let id = "";
+  for (let i = 0; i < 12; i++) id += Math.floor(Math.random() * 16).toString(16);
+  return id;
+}
+
+// The latest visit as the entity attributes describe it — all there is to
+// show when the details endpoint (which lists every visit) couldn't load.
+function visitFromAttributes(a) {
+  return {
+    id: null,
+    visit_date: a.our_visit_date,
+    overall_rating: a.our_overall_rating,
+    person_ratings: a.our_person_ratings || {},
+    playground_rating: a.our_playground_rating,
+    scenery_rating: a.our_scenery_rating,
+    wildlife_rating: a.our_wildlife_rating,
+    facilities_rating: a.our_facilities_rating,
+    parking_rating: a.our_parking_rating,
+    liked: a.our_liked,
+    disliked: a.our_disliked,
+    note: a.our_note,
+    photos: [],
+  };
+}
+
 function ratingColumn(key, label) {
   return {
     key,
@@ -167,7 +196,12 @@ const ALL_COLUMNS = [
     key: "our_visit_date",
     label: "Visited",
     value: (s) => s.attributes.our_visit_date || null,
-    display: (s) => formatLocalDate(s.attributes.our_visit_date),
+    // The latest visit; a park we've been back to says how many times.
+    display: (s) =>
+      formatLocalDate(s.attributes.our_visit_date) +
+      (s.attributes.our_visit_count > 1
+        ? ` <span class="muted">· ${s.attributes.our_visit_count} visits</span>`
+        : ""),
   },
   {
     key: "our_overall_rating",
@@ -194,7 +228,7 @@ const ALL_COLUMNS = [
     sortable: false,
     display: (s) =>
       `<button class="pv-rowbtn" data-entity="${escapeHtml(s.entity_id)}">${
-        s.attributes.our_visit_date != null ? "Edit" : "Review"
+        s.attributes.our_visit_date != null ? "Add visit" : "Review"
       }</button>`,
   },
 ];
@@ -220,6 +254,8 @@ class ParkVisitsTableCard extends HTMLElement {
     this._details = null;
     this._detailsError = null;
     this._formOpen = false;
+    // Which visit the form edits; null means a new visit.
+    this._formVisitId = null;
     this._busy = false;
     this._photoItems = [];
     this._lightboxIndex = null;
@@ -627,7 +663,8 @@ class ParkVisitsTableCard extends HTMLElement {
       (this._ourPhotoUrls || []).length,
       (this._immichPhotoUrls || []).length,
       this._details && this._details.immich ? this._details.immich.tag_id : "-",
-      this._formOpen ? "form" : "noform",
+      this._formOpen ? `form:${this._formVisitId || "new"}` : "noform",
+      JSON.stringify((this._details && this._details.our_visits) || []),
       this._pendingReview ? JSON.stringify(this._pendingReview) : "-",
       // So the "Set as next visit" button reflects the current selection.
       this._isNextPark(a.place_id) ? "next" : "notnext",
@@ -1114,6 +1151,7 @@ class ParkVisitsTableCard extends HTMLElement {
     // The form is a separate popup that takes the place of the detail view,
     // rather than a panel appended under Google's reviews.
     this._formOpen = straightToForm;
+    this._formVisitId = null;
     this._photoItems = [];
     this._lightboxIndex = null;
     this._renderDialog();
@@ -1220,6 +1258,7 @@ class ParkVisitsTableCard extends HTMLElement {
     this._immichPhotoUrls = [];
     this._fullUrls = {};
     this._formOpen = false;
+    this._formVisitId = null;
     this._renderedSignature = null;
     this._pendingReview = null;
     this._photoItems = [];
@@ -1295,8 +1334,27 @@ class ParkVisitsTableCard extends HTMLElement {
     // the order they appear in the page below.
     const immich = (d && d.immich) || {};
     const tagName = immich.tag_name || "";
+    // Every visit to this park, newest first. The details endpoint has them
+    // all; without it, the latest visit from the entity is all there is.
+    const visitsLive = !!(d && Array.isArray(d.our_visits));
+    const visits = visitsLive
+      ? d.our_visits
+      : a.our_visit_date != null
+      ? [visitFromAttributes(a)]
+      : [];
+    const photoDate = {};
+    visits.forEach((v) =>
+      (v.photos || []).forEach((f) => {
+        photoDate[f] = v.visit_date;
+      })
+    );
     this._photoItems = [
-      ...(this._ourPhotoUrls || []).map((p) => ({ url: p.url, source: "Our photo" })),
+      ...(this._ourPhotoUrls || []).map((p) => ({
+        url: p.url,
+        source: photoDate[p.filename]
+          ? `Our photo · ${formatLocalDate(photoDate[p.filename])}`
+          : "Our photo",
+      })),
       ...(this._immichPhotoUrls || []).map((p) => ({
         url: p.url,
         fullPath: p.fullPath,
@@ -1307,14 +1365,12 @@ class ParkVisitsTableCard extends HTMLElement {
     ];
     const ourCount = (this._ourPhotoUrls || []).length;
     const immichCount = (this._immichPhotoUrls || []).length;
-    const ourPhotos = (this._ourPhotoUrls || [])
-      .map(
-        (p, i) =>
-          `<img class="pv-photo pv-photo-click" data-index="${i}" src="${escapeHtml(
-            p.url
-          )}" loading="lazy" alt="">`
-      )
-      .join("");
+    // Lightbox index of each of our photos, so a visit's own strip opens
+    // the right one.
+    const ourPhotoIndex = {};
+    (this._ourPhotoUrls || []).forEach((p, i) => {
+      ourPhotoIndex[p.filename] = i;
+    });
     const immichPhotos = (this._immichPhotoUrls || [])
       .map(
         (p, i) =>
@@ -1351,37 +1407,80 @@ class ParkVisitsTableCard extends HTMLElement {
           d ? "Google has no written reviews for this park." : "Loading…"
         }</div>`;
 
-    const hasOurReview = a.our_visit_date != null;
+    const hasOurReview = visits.some((v) => v.visit_date);
     const ratingLine = (label, value) =>
       value != null ? `<div><strong>${label}:</strong> ${escapeHtml(value)}/10</div>` : "";
-    const personRatings = a.our_person_ratings || {};
-    const personRatingLines = this._people
-      .map((p) => ratingLine(p.name, personRatings[p.id]))
-      .join("");
-    const ourReview = hasOurReview
-      ? `
-        <div class="pv-ourreview">
-          ${ratingLine("Overall Rating", a.our_overall_rating)}
-          ${personRatingLines}
-          ${ratingLine("Playground", a.our_playground_rating)}
-          ${ratingLine("Scenery", a.our_scenery_rating)}
-          ${ratingLine("Wildlife", a.our_wildlife_rating)}
-          ${ratingLine("Facilities", a.our_facilities_rating)}
-          ${ratingLine("Parking", a.our_parking_rating)}
-          ${a.our_liked ? `<div><strong>Liked:</strong> ${escapeHtml(a.our_liked)}</div>` : ""}
-          ${
-            a.our_disliked
-              ? `<div><strong>Didn't like:</strong> ${escapeHtml(a.our_disliked)}</div>`
-              : ""
-          }
-          ${a.our_note ? `<div><strong>Notes:</strong> ${escapeHtml(a.our_note)}</div>` : ""}
-          <div class="muted pv-when">Visited ${escapeHtml(formatLocalDate(a.our_visit_date))}</div>
-        </div>`
+    const visitHtml = (v) => {
+      const personRatings = v.person_ratings || {};
+      const photos = (v.photos || [])
+        .filter((f) => ourPhotoIndex[f] != null)
+        .map(
+          (f) =>
+            `<img class="pv-photo pv-photo-click" data-index="${
+              ourPhotoIndex[f]
+            }" src="${escapeHtml(
+              this._ourPhotoUrls[ourPhotoIndex[f]].url
+            )}" loading="lazy" alt="">`
+        )
+        .join("");
+      // Editing needs the visit's id, which only the details endpoint has.
+      const edit =
+        visitsLive && v.id
+          ? `<button class="pv-linkbtn pv-edit-visit" data-visit-id="${escapeHtml(v.id)}">${
+              v.visit_date ? "Edit" : "Write review"
+            }</button>`
+          : "";
+      return `
+        <div class="pv-visit">
+          <div class="pv-visit-head">
+            <strong>${
+              v.visit_date
+                ? `Visited ${escapeHtml(formatLocalDate(v.visit_date))}`
+                : "Photos waiting for a review"
+            }</strong>
+            ${edit}
+          </div>
+          <div class="pv-ourreview">
+            ${ratingLine("Overall Rating", v.overall_rating)}
+            ${this._people.map((p) => ratingLine(p.name, personRatings[p.id])).join("")}
+            ${ratingLine("Playground", v.playground_rating)}
+            ${ratingLine("Scenery", v.scenery_rating)}
+            ${ratingLine("Wildlife", v.wildlife_rating)}
+            ${ratingLine("Facilities", v.facilities_rating)}
+            ${ratingLine("Parking", v.parking_rating)}
+            ${v.liked ? `<div><strong>Liked:</strong> ${escapeHtml(v.liked)}</div>` : ""}
+            ${
+              v.disliked
+                ? `<div><strong>Didn't like:</strong> ${escapeHtml(v.disliked)}</div>`
+                : ""
+            }
+            ${v.note ? `<div><strong>Notes:</strong> ${escapeHtml(v.note)}</div>` : ""}
+          </div>
+          ${photos ? `<div class="pv-photos">${photos}</div>` : ""}
+        </div>`;
+    };
+    const datedCount = visits.filter((v) => v.visit_date).length;
+    const ourReview = visits.length
+      ? visits.map(visitHtml).join("")
       : `<div class="muted">We haven't reviewed this park yet.</div>`;
+    const ourHeading =
+      datedCount > 1 ? `Our visits (${datedCount})` : datedCount ? "Our visit" : "Our review";
+
+    // The visit the form is editing, or null for a new one.
+    const formVisit = this._formVisitId
+      ? visits.find((v) => v.id === this._formVisitId) || null
+      : null;
+    const formTitle = formVisit
+      ? formVisit.visit_date
+        ? "Edit visit"
+        : "Write review"
+      : hasOurReview
+      ? "Add a visit"
+      : "Write review";
 
     const title = escapeHtml(a.friendly_name || state.entity_id);
     const body = this._formOpen
-      ? this._formHtml(a, hasOurReview)
+      ? this._formHtml(formVisit)
       : `
             <div class="pv-meta">
               ${
@@ -1426,7 +1525,7 @@ class ParkVisitsTableCard extends HTMLElement {
 
             <div class="pv-actions">
               <button class="pv-btn pv-write">${
-                hasOurReview ? "Edit our review" : "Write a review"
+                hasOurReview ? "Add another visit" : "Write a review"
               }</button>
               <button class="pv-btn pv-secondary pv-set-next">${
                 this._isNextPark(a.place_id) ? "✓ Next up" : "Set as next visit"
@@ -1439,9 +1538,8 @@ class ParkVisitsTableCard extends HTMLElement {
                 : ""
             }
 
-            <h3>Our review</h3>
+            <h3>${ourHeading}</h3>
             ${ourReview}
-            ${ourPhotos ? `<div class="pv-photos">${ourPhotos}</div>` : ""}
 
             ${this._immichSectionHtml(immich, immichPhotos)}
 
@@ -1458,7 +1556,7 @@ class ParkVisitsTableCard extends HTMLElement {
       <div class="pv-backdrop">
         <div class="pv-dialog" role="dialog" aria-modal="true">
           <div class="pv-dialog-head">
-            <h2>${this._formOpen ? `${hasOurReview ? "Edit" : "Write"} review — ${title}` : title}</h2>
+            <h2>${this._formOpen ? `${formTitle} — ${title}` : title}</h2>
             <button class="pv-close" title="Close">✕</button>
           </div>
           <div class="pv-dialog-body">${body}</div>
@@ -1527,9 +1625,17 @@ class ParkVisitsTableCard extends HTMLElement {
     if (write) {
       write.addEventListener("click", () => {
         this._formOpen = true;
+        this._formVisitId = null;
         this._renderDialog();
       });
     }
+    root.querySelectorAll(".pv-edit-visit").forEach((button) => {
+      button.addEventListener("click", () => {
+        this._formOpen = true;
+        this._formVisitId = button.dataset.visitId;
+        this._renderDialog();
+      });
+    });
 
     const setNext = root.querySelector(".pv-set-next");
     if (setNext) {
@@ -1583,7 +1689,7 @@ class ParkVisitsTableCard extends HTMLElement {
     this._wireTagPicker(root, a.place_id);
 
     const form = root.querySelector(".pv-form");
-    if (form) this._wireForm(form, a, hasOurReview);
+    if (form) this._wireForm(form, a, formVisit);
   }
 
   /**
@@ -1677,10 +1783,17 @@ class ParkVisitsTableCard extends HTMLElement {
     });
   }
 
-  _formHtml(a, hasOurReview) {
+  /**
+   * The review form for one visit — ``visit`` when editing one, null when
+   * adding a new visit (which starts blank, dated today).
+   */
+  _formHtml(visit) {
+    const v = visit || {};
     // Existing photos get their own delete buttons; removing one is immediate
-    // and separate from saving the text fields.
+    // and separate from saving the text fields. Only this visit's photos.
+    const visitPhotos = new Set(v.photos || []);
     const existing = (this._ourPhotoUrls || [])
+      .filter((p) => visitPhotos.has(p.filename))
       .map(
         (p) => `
         <div class="pv-photo-wrap">
@@ -1701,7 +1814,7 @@ class ParkVisitsTableCard extends HTMLElement {
         <input type="number" name="${name}" min="0" max="10" step="0.5"
                value="${escapeHtml(value != null ? value : "")}">
       </div>`;
-    const personRatings = a.our_person_ratings || {};
+    const personRatings = v.person_ratings || {};
     const personRatingField = (id, label) => `
       <div class="pv-rating-field">
         <label>${label}</label>
@@ -1714,24 +1827,24 @@ class ParkVisitsTableCard extends HTMLElement {
       <form class="pv-form">
         <label>Visit date</label>
         <input type="date" name="visit_date"
-               value="${escapeHtml(a.our_visit_date || todayLocalDate())}" required>
+               value="${escapeHtml(v.visit_date || todayLocalDate())}" required>
 
         <label class="pv-form-section">Ratings (out of 10)</label>
         <div class="pv-rating-grid">
           ${this._people.map((p) => personRatingField(p.id, p.name)).join("")}
-          ${ratingField("playground_rating", "Playground", a.our_playground_rating)}
-          ${ratingField("scenery_rating", "Scenery", a.our_scenery_rating)}
-          ${ratingField("wildlife_rating", "Wildlife", a.our_wildlife_rating)}
-          ${ratingField("facilities_rating", "Facilities", a.our_facilities_rating)}
-          ${ratingField("parking_rating", "Parking", a.our_parking_rating)}
+          ${ratingField("playground_rating", "Playground", v.playground_rating)}
+          ${ratingField("scenery_rating", "Scenery", v.scenery_rating)}
+          ${ratingField("wildlife_rating", "Wildlife", v.wildlife_rating)}
+          ${ratingField("facilities_rating", "Facilities", v.facilities_rating)}
+          ${ratingField("parking_rating", "Parking", v.parking_rating)}
         </div>
 
         <label>What we liked</label>
-        <textarea name="liked" rows="3">${escapeHtml(a.our_liked || "")}</textarea>
+        <textarea name="liked" rows="3">${escapeHtml(v.liked || "")}</textarea>
         <label>What we didn't like</label>
-        <textarea name="disliked" rows="3">${escapeHtml(a.our_disliked || "")}</textarea>
+        <textarea name="disliked" rows="3">${escapeHtml(v.disliked || "")}</textarea>
         <label>Other notes</label>
-        <textarea name="note" rows="3">${escapeHtml(a.our_note || "")}</textarea>
+        <textarea name="note" rows="3">${escapeHtml(v.note || "")}</textarea>
         ${existing ? `<label>Photos</label><div class="pv-photos">${existing}</div>` : ""}
         ${
           this.config.show_upload
@@ -1743,8 +1856,8 @@ class ParkVisitsTableCard extends HTMLElement {
           <button type="submit" class="pv-btn">Save review</button>
           <button type="button" class="pv-btn pv-secondary pv-cancel">Cancel</button>
           ${
-            hasOurReview
-              ? `<button type="button" class="pv-btn pv-danger pv-delete">Delete review</button>`
+            visit
+              ? `<button type="button" class="pv-btn pv-danger pv-delete">Delete this visit</button>`
               : ""
           }
           <span class="pv-status"></span>
@@ -1752,9 +1865,12 @@ class ParkVisitsTableCard extends HTMLElement {
       </form>`;
   }
 
-  _wireForm(form, attrs, hasOurReview) {
+  _wireForm(form, attrs, visit) {
     const status = form.querySelector(".pv-status");
     const placeId = attrs.place_id;
+    // Editing writes back to the same visit; a new visit gets its id here so
+    // the photos below can be uploaded to it.
+    const visitId = (visit && visit.id) || newVisitId();
 
     form.querySelector(".pv-cancel").addEventListener("click", () => {
       this._formOpen = false;
@@ -1767,12 +1883,16 @@ class ParkVisitsTableCard extends HTMLElement {
         if (this._busy) return;
         // Deleting also removes the photo files from disk, so make that plain
         // before doing it.
-        const photoCount = (this._ourPhotoUrls || []).length;
+        const photoCount = ((visit && visit.photos) || []).length;
+        const what =
+          visit && visit.visit_date
+            ? `our visit on ${formatLocalDate(visit.visit_date)}`
+            : "this visit";
         const warning = photoCount
-          ? `Delete our review and ${photoCount} uploaded photo${
+          ? `Delete ${what} and its ${photoCount} uploaded photo${
               photoCount === 1 ? "" : "s"
             }? This can't be undone.`
-          : "Delete our review? This can't be undone.";
+          : `Delete ${what}? This can't be undone.`;
         if (!window.confirm(warning)) return;
 
         this._busy = true;
@@ -1781,11 +1901,12 @@ class ParkVisitsTableCard extends HTMLElement {
         try {
           await this._hass.callService("park_visits", "delete_review", {
             place_id: placeId,
+            visit_id: visitId,
           });
-          this._pendingReview = { placeId, cleared: true };
           this._formOpen = false;
-          this._ourPhotoUrls = [];
+          this._formVisitId = null;
           await this._reloadDetails(placeId);
+          this._pendingFromDetails(placeId);
           this._renderDialog();
         } catch (err) {
           status.textContent = `Couldn't delete: ${err && err.message ? err.message : err}`;
@@ -1864,28 +1985,35 @@ class ParkVisitsTableCard extends HTMLElement {
       try {
         await this._hass.callService("park_visits", "rate_park", {
           place_id: placeId,
+          visit_id: visitId,
           ...submitted,
         });
-        this._pendingReview = {
-          placeId,
-          visitDate: submitted.visit_date,
-          values: {
-            our_person_ratings: personRatings,
-            our_playground_rating:
-              submitted.playground_rating != null ? submitted.playground_rating : null,
-            our_scenery_rating: submitted.scenery_rating != null ? submitted.scenery_rating : null,
-            our_wildlife_rating:
-              submitted.wildlife_rating != null ? submitted.wildlife_rating : null,
-            our_facilities_rating:
-              submitted.facilities_rating != null ? submitted.facilities_rating : null,
-            our_parking_rating: submitted.parking_rating != null ? submitted.parking_rating : null,
-            our_overall_rating: overallRating,
-            our_liked: submitted.liked,
-            our_disliked: submitted.disliked,
-            our_note: submitted.note,
-            our_visit_date: submitted.visit_date,
-          },
-        };
+        // Until the details reload below says otherwise, assume this visit
+        // is the latest if its date is at least as recent as the latest one.
+        if (!attrs.our_visit_date || submitted.visit_date >= attrs.our_visit_date) {
+          this._pendingReview = {
+            placeId,
+            visitDate: submitted.visit_date,
+            values: {
+              our_person_ratings: personRatings,
+              our_playground_rating:
+                submitted.playground_rating != null ? submitted.playground_rating : null,
+              our_scenery_rating:
+                submitted.scenery_rating != null ? submitted.scenery_rating : null,
+              our_wildlife_rating:
+                submitted.wildlife_rating != null ? submitted.wildlife_rating : null,
+              our_facilities_rating:
+                submitted.facilities_rating != null ? submitted.facilities_rating : null,
+              our_parking_rating:
+                submitted.parking_rating != null ? submitted.parking_rating : null,
+              our_overall_rating: overallRating,
+              our_liked: submitted.liked,
+              our_disliked: submitted.disliked,
+              our_note: submitted.note,
+              our_visit_date: submitted.visit_date,
+            },
+          };
+        }
 
         // form.photo is absent entirely when show_upload is off.
         const files = form.photo && form.photo.files ? Array.from(form.photo.files) : [];
@@ -1896,7 +2024,7 @@ class ParkVisitsTableCard extends HTMLElement {
               ? `Uploading photo ${i + 1} of ${files.length}…`
               : "Uploading photo…";
           try {
-            await this._uploadPhoto(placeId, files[i]);
+            await this._uploadPhoto(placeId, files[i], visitId);
           } catch (err) {
             failedUploads.push(files[i].name);
           }
@@ -1918,7 +2046,9 @@ class ParkVisitsTableCard extends HTMLElement {
         status.textContent = "Saved ✓";
         status.classList.add("ok");
         this._formOpen = false;
+        this._formVisitId = null;
         await this._reloadDetails(placeId);
+        this._pendingFromDetails(placeId);
         this._renderDialog();
       } catch (err) {
         const message = err && err.message ? err.message : err;
@@ -1942,12 +2072,49 @@ class ParkVisitsTableCard extends HTMLElement {
     }
   }
 
-  async _uploadPhoto(placeId, file) {
+  /**
+   * Point the optimistic overlay at whatever the freshly reloaded details
+   * say is now the latest visit (or at "no review" once none are left).
+   *
+   * Editing an older visit, deleting the latest, or moving a visit's date
+   * all change which visit the entity reports, and the entity only catches
+   * up on the next state push.
+   */
+  _pendingFromDetails(placeId) {
+    const visits = this._details && this._details.our_visits;
+    if (!Array.isArray(visits)) return;
+    const latest = visits.find((v) => v.visit_date);
+    if (!latest) {
+      this._pendingReview = { placeId, cleared: true };
+      return;
+    }
+    const orNull = (value) => (value != null ? value : null);
+    this._pendingReview = {
+      placeId,
+      visitDate: latest.visit_date,
+      values: {
+        our_person_ratings: latest.person_ratings || {},
+        our_playground_rating: orNull(latest.playground_rating),
+        our_scenery_rating: orNull(latest.scenery_rating),
+        our_wildlife_rating: orNull(latest.wildlife_rating),
+        our_facilities_rating: orNull(latest.facilities_rating),
+        our_parking_rating: orNull(latest.parking_rating),
+        our_overall_rating: orNull(latest.overall_rating),
+        our_liked: latest.liked || "",
+        our_disliked: latest.disliked || "",
+        our_note: latest.note || "",
+        our_visit_date: latest.visit_date,
+      },
+    };
+  }
+
+  async _uploadPhoto(placeId, file, visitId) {
     // Multipart, so this goes out as a raw fetch rather than callApi (which
     // is JSON-only). The auth token comes from the hass object.
     const body = new FormData();
     body.append("photo", file, file.name);
-    const response = await fetch(`/api/park_visits/upload/${placeId}`, {
+    const query = visitId ? `?visit_id=${encodeURIComponent(visitId)}` : "";
+    const response = await fetch(`/api/park_visits/upload/${placeId}${query}`, {
       method: "POST",
       body,
       headers: { Authorization: `Bearer ${this._hass.auth.data.access_token}` },
@@ -2136,6 +2303,18 @@ const STYLES = `
   .pv-review-text { font-size: 14px; margin-top: 4px; white-space: pre-wrap; }
   .pv-ourreview { font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
   .pv-when { font-size: 12px; }
+  .pv-visit { padding: 10px 0; border-bottom: 1px solid var(--divider-color, #2a2a2a); }
+  .pv-visit:last-child { border-bottom: none; }
+  .pv-visit .pv-photos { margin-top: 8px; }
+  .pv-visit-head {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+    margin-bottom: 4px; font-size: 14px;
+  }
+  .pv-linkbtn {
+    background: none; border: none; padding: 2px 4px; cursor: pointer; font: inherit;
+    font-size: 13px; color: var(--primary-color, #03a9f4);
+  }
+  .pv-linkbtn:hover { text-decoration: underline; }
   .pv-actions { margin-top: 16px; }
   .pv-btn {
     padding: 8px 16px; border: none; border-radius: 6px; cursor: pointer; font: inherit;

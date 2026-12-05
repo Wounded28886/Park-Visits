@@ -1,9 +1,11 @@
 rate_park:
   name: Rate a park
   description: >-
-    Record your own review for a tracked park. Photos are attached separately
-    by the Park Visits table card, which uploads them to
-    /api/park_visits/upload/<place_id>.
+    Record a visit to a tracked park, or edit one. A park can be visited
+    more than once: calling this for a new date adds another visit, while
+    calling it again for the same date (or with that visit's visit_id)
+    edits it. Photos are attached separately by the Park Visits table card,
+    which uploads them to /api/park_visits/upload/<place_id>?visit_id=<id>.
   fields:
     place_id:
       name: Park
@@ -17,6 +19,15 @@ rate_park:
       required: true
       selector:
         date:
+    visit_id:
+      name: Visit
+      description: >-
+        Optional. The id of the visit to edit, as the park's details list it.
+        An id the park doesn't have yet adds a new visit under it. Leave it
+        out to edit the visit on visit_date, or add one if there isn't one.
+      required: false
+      selector:
+        text:
     person_ratings:
       name: Person ratings
       description: >-
@@ -103,13 +114,20 @@ rate_park:
 delete_review:
   name: Delete a review
   description: >-
-    Remove our review for a park, including every photo uploaded with it.
-    The photo files are deleted from disk. This cannot be undone.
+    Remove one visit to a park, or with no visit_id every visit, including
+    the photos uploaded with it. The photo files are deleted from disk. This
+    cannot be undone.
   fields:
     place_id:
       name: Park
       description: The Google place_id of the park.
       required: true
+      selector:
+        text:
+    visit_id:
+      name: Visit
+      description: Optional. The id of the one visit to delete; leave it out to delete them all.
+      required: false
       selector:
         text:
 

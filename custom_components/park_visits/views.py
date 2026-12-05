@@ -67,6 +67,26 @@ _FILENAME_RE = re.compile(r"^[a-f0-9]{32}\.(jpg|png|webp|gif)$")
 # Immich ids are UUIDs; kept loose enough to survive a format change, tight
 # enough that nothing here can be bent into a path or a query string.
 _IMMICH_ID_RE = re.compile(r"^[A-Za-z0-9\-]{1,64}$")
+_VISIT_ID_RE = re.compile(r"^[a-f0-9]{6,32}$")
+
+
+def visit_payload(review: Any) -> dict[str, Any]:
+    """One visit as the cards read it."""
+    return {
+        "id": review.id,
+        "visit_date": review.visit_date or None,
+        "overall_rating": review.overall_rating,
+        "person_ratings": dict(review.person_ratings),
+        "playground_rating": review.playground_rating,
+        "scenery_rating": review.scenery_rating,
+        "wildlife_rating": review.wildlife_rating,
+        "facilities_rating": review.facilities_rating,
+        "parking_rating": review.parking_rating,
+        "liked": review.liked,
+        "disliked": review.disliked,
+        "note": review.note,
+        "photos": list(review.photos),
+    }
 
 
 def photo_dir(hass: HomeAssistant, place_id: str) -> str:
@@ -223,8 +243,14 @@ class ParkDetailsView(HomeAssistantView):
         data = _entry_data(self.hass)
         if not data:
             return []
-        review = data["reviews"].get(place_id)
-        return list(review.photos) if review else []
+        return data["reviews"].all_photos(place_id)
+
+    def _our_visits(self, place_id: str) -> list[dict[str, Any]]:
+        """Every visit to this park, newest first, read live like the photos."""
+        data = _entry_data(self.hass)
+        if not data:
+            return []
+        return [visit_payload(r) for r in data["reviews"].visits(place_id)]
 
     async def _immich_payload(self, place_id: str) -> dict[str, Any]:
         """This park's Immich tag and the photos carrying it.
@@ -270,6 +296,7 @@ class ParkDetailsView(HomeAssistantView):
                     **cached.payload,
                     "cached": True,
                     "our_photos": self._our_photos(place_id),
+                    "our_visits": self._our_visits(place_id),
                     "immich": await self._immich_payload(place_id),
                 }
             )
@@ -317,7 +344,13 @@ class ParkDetailsView(HomeAssistantView):
             )
 
         return self.json(
-            {**payload, "cached": False, "our_photos": self._our_photos(place_id)}
+            {
+                **payload,
+                "cached": False,
+                "our_photos": self._our_photos(place_id),
+                "our_visits": self._our_visits(place_id),
+                "immich": await self._immich_payload(place_id),
+            }
         )
 
 
@@ -410,6 +443,11 @@ class UploadPhotoView(HomeAssistantView):
     async def post(self, request: web.Request, place_id: str) -> web.Response:
         if not _PLACE_ID_RE.match(place_id):
             return self.json_message("Invalid place_id", 400)
+        # Which visit the photo belongs to. Optional: without one it joins
+        # the latest visit.
+        visit_id = request.query.get("visit_id") or None
+        if visit_id and not _VISIT_ID_RE.match(visit_id):
+            return self.json_message("Invalid visit_id", 400)
 
         data = _entry_data(self.hass)
         if not data:
@@ -461,10 +499,12 @@ class UploadPhotoView(HomeAssistantView):
             park_name = next(
                 (p.name for p in coordinator.data if p.place_id == place_id), ""
             )
-        await data["reviews"].async_add_photo(place_id, filename, park_name=park_name)
+        review = await data["reviews"].async_add_photo(
+            place_id, filename, park_name=park_name, visit_id=visit_id
+        )
         await coordinator.async_refresh_reviews()
 
-        return self.json({"filename": filename})
+        return self.json({"filename": filename, "visit_id": review.id})
 
 
 class ParkSearchView(HomeAssistantView):
@@ -648,10 +688,15 @@ class GalleryView(HomeAssistantView):
         # A park earns a place in the gallery if it has pictures from either
         # source: an Immich-tagged park with no review still has photos worth
         # showing, and clicking one should still name the park.
+        # Each visit carries its own photos, so the card can date every
+        # uploaded photo with the day it was taken on and show that visit's
+        # review beside it, rather than the latest one.
+        all_visits = data["reviews"].all_visits()
         items = []
         for place_id in dict.fromkeys([*reviews, *park_tags]):
             review = reviews.get(place_id)
-            photos = list(review.photos) if review else []
+            visits = all_visits.get(place_id, [])
+            photos = [name for visit in visits for name in visit.photos]
             assets = immich_assets.get(place_id, [])
             if not photos and not assets:
                 continue
@@ -660,6 +705,7 @@ class GalleryView(HomeAssistantView):
                 {
                     "place_id": place_id,
                     "name": live_names.get(place_id) or saved_name or "Unknown park",
+                    # The latest visit, kept flat for older cards.
                     "overall_rating": review.overall_rating if review else None,
                     "person_ratings": dict(review.person_ratings) if review else {},
                     "liked": review.liked if review else "",
@@ -667,6 +713,8 @@ class GalleryView(HomeAssistantView):
                     "note": review.note if review else "",
                     "visit_date": (review.visit_date or None) if review else None,
                     "photos": photos,
+                    "visits": [visit_payload(v) for v in visits],
+                    # [{"id", "taken_at"}], so Immich photos can be dated too.
                     "immich_assets": assets,
                     # Named so the gallery can offer a filter by tag as well
                     # as by park; empty for parks with no Immich link.
@@ -679,8 +727,8 @@ class GalleryView(HomeAssistantView):
 
     async def _async_immich_assets(
         self, data: dict[str, Any], park_tags: dict[str, dict[str, str]]
-    ) -> dict[str, list[str]]:
-        """Asset ids per park, fetched in parallel (one Immich call per tag).
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Assets per park, fetched in parallel (one Immich call per tag).
 
         A failing tag yields no photos rather than sinking the gallery — the
         uploaded ones are still worth rendering.
@@ -691,13 +739,13 @@ class GalleryView(HomeAssistantView):
 
         place_ids = list(park_tags)
 
-        async def _for(place_id: str) -> list[str]:
+        async def _for(place_id: str) -> list[dict[str, Any]]:
             try:
                 assets = await client.async_assets_for_tag(park_tags[place_id]["tag_id"])
             except ImmichError as err:
                 _LOGGER.warning("Gallery: Immich lookup failed for %s: %s", place_id, err)
                 return []
-            return [asset.id for asset in assets]
+            return [{"id": asset.id, "taken_at": asset.taken_at} for asset in assets]
 
         results = await asyncio.gather(*(_for(place_id) for place_id in place_ids))
         return dict(zip(place_ids, results))

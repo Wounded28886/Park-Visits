@@ -1,8 +1,10 @@
 /**
  * Park Visits Gallery Card
  *
- * A collage of every photo we've uploaded with a park review. Clicking a
- * photo opens it large, with the park's name and our review beside it.
+ * A collage of every photo we've uploaded with a park review. Each tile is
+ * dated with the visit it came from (or, for Immich photos, the day it was
+ * taken); the park's name only appears on hover. Clicking a photo opens it
+ * large, with the park's name and the review from that visit beside it.
  *
  * Install: copy this file to config/www/park-visits-gallery-card.js, then
  * add it as a dashboard resource (Settings > Dashboards > Resources):
@@ -31,6 +33,38 @@ function formatLocalDate(dateStr) {
   if (!dateStr) return "—";
   const d = new Date(`${dateStr}T00:00:00`);
   return Number.isNaN(d.getTime()) ? dateStr : d.toLocaleDateString();
+}
+
+// Short date for a tile, e.g. "20 Sep 2026". Takes "YYYY-MM-DD" or a full
+// ISO timestamp (Immich), of which only the date part matters.
+function formatTileDate(value) {
+  const day = String(value || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return "";
+  const d = new Date(`${day}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return day;
+  try {
+    return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+  } catch (err) {
+    return d.toLocaleDateString();
+  }
+}
+
+// The visits a park entry carries. Older servers send only the latest
+// visit's fields flat on the park, so build a single visit from those.
+function parkVisits(park) {
+  if (Array.isArray(park.visits)) return park.visits;
+  return [
+    {
+      id: null,
+      visit_date: park.visit_date,
+      overall_rating: park.overall_rating,
+      person_ratings: park.person_ratings,
+      liked: park.liked,
+      disliked: park.disliked,
+      note: park.note,
+      photos: park.photos || [],
+    },
+  ];
 }
 
 // Mirrors util.slugify_person on the backend — must stay identical, since
@@ -283,31 +317,56 @@ class ParkVisitsGalleryCard extends HTMLElement {
     // each signature is its own WebSocket round-trip.
     const pending = [];
     for (const park of this._items) {
-      for (const filename of park.photos) {
-        pending.push({
-          park,
-          filename,
-          path: `/api/park_visits/photo/${park.place_id}/${filename}`,
-        });
+      const visits = parkVisits(park);
+      const parkTiles = [];
+      // Uploaded photos belong to a visit, and take its date.
+      for (const visit of visits) {
+        for (const filename of visit.photos || []) {
+          parkTiles.push({
+            park,
+            visit,
+            date: visit.visit_date || "",
+            filename,
+            path: `/api/park_visits/photo/${park.place_id}/${filename}`,
+          });
+        }
       }
       // Photos matched by the park's Immich tag sit alongside the uploaded
       // ones; they're relayed by the integration, so they sign the same way.
+      // Each is dated with the day it was taken, and paired with our visit
+      // on that day if there was one.
       // Tiles use Immich's small size; the lightbox fetches the full preview
       // for the single photo being opened.
-      for (const assetId of park.immich_assets || []) {
-        pending.push({
+      for (const asset of park.immich_assets || []) {
+        // Older servers sent bare ids.
+        const assetId = typeof asset === "string" ? asset : asset.id;
+        const date = typeof asset === "string" ? "" : String(asset.taken_at || "").slice(0, 10);
+        parkTiles.push({
           park,
+          visit: (date && visits.find((v) => v.visit_date === date)) || null,
+          date,
           filename: null,
           path: `/api/park_visits/immich/thumb/thumbnail/${assetId}`,
           fullPath: `/api/park_visits/immich/thumb/preview/${assetId}`,
         });
       }
+      // Newest first within a park, so photos from one visit sit together.
+      // sort() isn't guaranteed stable on old browsers, so break ties by
+      // the original order.
+      parkTiles
+        .map((t, i) => ({ t, i }))
+        .sort((a, b) =>
+          a.t.date === b.t.date ? a.i - b.i : (b.t.date || "").localeCompare(a.t.date || "")
+        )
+        .forEach(({ t }) => pending.push(t));
     }
 
     const urls = await Promise.all(pending.map((p) => this._signedPath(p.path)));
     this._tiles = pending
       .map((p, i) => ({
         park: p.park,
+        visit: p.visit,
+        date: p.date,
         filename: p.filename,
         url: urls[i],
         fullPath: p.fullPath,
@@ -361,18 +420,25 @@ class ParkVisitsGalleryCard extends HTMLElement {
       ` across ${parkCount} park${parkCount === 1 ? "" : "s"}` +
       (filtered ? ` (of ${this._tiles.length})` : "");
 
+    // The date is always on the tile; the park's name only shows on hover
+    // (or keyboard focus), so a wall of photos from one park doesn't repeat
+    // its name on every one.
     grid.innerHTML = this._visible
-      .map(
-        (tile, index) => `
-        <button class="pvg-tile" data-index="${index}" title="${escapeHtml(
-          tile.park.name
+      .map((tile, index) => {
+        const date = formatTileDate(tile.date);
+        return `
+        <button class="pvg-tile" data-index="${index}" aria-label="${escapeHtml(
+          date ? `${tile.park.name}, ${date}` : tile.park.name
         )}">
           <img src="${escapeHtml(tile.url)}" loading="lazy" alt="${escapeHtml(
           tile.park.name
         )}">
-          <span class="pvg-caption">${escapeHtml(tile.park.name)}</span>
-        </button>`
-      )
+          <span class="pvg-caption">
+            <span class="pvg-caption-name">${escapeHtml(tile.park.name)}</span>
+            ${date ? `<span class="pvg-caption-date">${escapeHtml(date)}</span>` : ""}
+          </span>
+        </button>`;
+      })
       .join("");
 
     grid.querySelectorAll(".pvg-tile").forEach((button) => {
@@ -414,31 +480,45 @@ class ParkVisitsGalleryCard extends HTMLElement {
       return;
     }
     const tile = this._visible[this._openIndex];
-    const { park } = tile;
+    const { park, visit } = tile;
     const url = tile.fullUrl || tile.url;
     const many = this._visible.length > 1;
+    const visitCount = parkVisits(park).filter((v) => v.visit_date).length;
 
     const ratingLine = (label, value) =>
       value != null ? `<div><strong>${label}:</strong> ${escapeHtml(value)}/10</div>` : "";
-    const personRatings = park.person_ratings || {};
+    // The review shown is the one from the visit this photo belongs to, so
+    // a second trip to the same park shows its own ratings and notes.
+    const personRatings = (visit && visit.person_ratings) || {};
     const personRatingLines = this._configuredPeople()
       .map((p) => ratingLine(p.name, personRatings[p.id]))
       .join("");
-    const review = park.visit_date
-      ? `
+    const visitNote =
+      visitCount > 1 ? ` <span class="pvg-muted">· one of ${visitCount} visits</span>` : "";
+    let review;
+    if (visit && visit.visit_date) {
+      review = `
         <div class="pvg-review">
-          ${ratingLine("Overall Rating", park.overall_rating)}
+          <div class="pvg-muted">Visited ${escapeHtml(formatLocalDate(visit.visit_date))}${visitNote}</div>
+          ${ratingLine("Overall Rating", visit.overall_rating)}
           ${personRatingLines}
-          ${park.liked ? `<div><strong>Liked:</strong> ${escapeHtml(park.liked)}</div>` : ""}
+          ${visit.liked ? `<div><strong>Liked:</strong> ${escapeHtml(visit.liked)}</div>` : ""}
           ${
-            park.disliked
-              ? `<div><strong>Didn't like:</strong> ${escapeHtml(park.disliked)}</div>`
+            visit.disliked
+              ? `<div><strong>Didn't like:</strong> ${escapeHtml(visit.disliked)}</div>`
               : ""
           }
-          ${park.note ? `<div><strong>Notes:</strong> ${escapeHtml(park.note)}</div>` : ""}
-          <div class="pvg-muted">Visited ${escapeHtml(formatLocalDate(park.visit_date))}</div>
-        </div>`
-      : `<div class="pvg-muted">Photo added, but this park hasn't been reviewed yet.</div>`;
+          ${visit.note ? `<div><strong>Notes:</strong> ${escapeHtml(visit.note)}</div>` : ""}
+        </div>`;
+    } else if (tile.date && !tile.filename) {
+      review = `<div class="pvg-muted">Taken ${escapeHtml(
+        formatLocalDate(tile.date)
+      )} — no review for that day.</div>`;
+    } else if (tile.filename) {
+      review = `<div class="pvg-muted">Photo added, but this visit hasn't been reviewed yet.</div>`;
+    } else {
+      review = "";
+    }
 
     root.innerHTML = `
       <div class="pvg-backdrop">
@@ -520,10 +600,22 @@ const STYLES = `
   .pvg-tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .pvg-tile:hover img { transform: scale(1.04); transition: transform 0.15s ease; }
   .pvg-caption {
-    position: absolute; left: 0; right: 0; bottom: 0; padding: 6px 8px;
+    position: absolute; left: 0; right: 0; bottom: 0; padding: 14px 8px 6px;
+    display: flex; flex-direction: column; gap: 1px;
     font-size: 12px; text-align: left; color: #fff;
+    background: linear-gradient(transparent, rgba(0,0,0,0.7));
+    pointer-events: none;
+  }
+  .pvg-caption > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pvg-caption-date { opacity: 0.9; }
+  /* Where the park's name is on the tile: on hover or keyboard focus only. */
+  .pvg-caption-name { display: none; font-weight: 500; }
+  .pvg-tile:hover .pvg-caption-name,
+  .pvg-tile:focus-visible .pvg-caption-name { display: block; }
+  /* Undated tiles have no caption at all until hovered. */
+  .pvg-caption:not(:has(.pvg-caption-date)) { background: none; }
+  .pvg-tile:hover .pvg-caption, .pvg-tile:focus-visible .pvg-caption {
     background: linear-gradient(transparent, rgba(0,0,0,0.75));
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .pvg-muted { opacity: 0.65; }
   .pvg-backdrop {

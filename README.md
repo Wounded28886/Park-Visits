@@ -72,9 +72,12 @@ every visited park.
     field when a park's pictures come from Immich instead.
   - `park-visits-gallery-card` — a collage of every photo attached to a
     review or matched by a park's Immich tag, filterable by park and by
-    Immich tag (`show_filter: false` hides the filter bar). Click one to see
-    it large alongside the park name and our review, and page through the
-    rest — paging follows whatever the filter has narrowed things to.
+    Immich tag (`show_filter: false` hides the filter bar). Every tile is
+    dated — uploaded photos with the visit they belong to, Immich photos
+    with the day they were taken — and the park's name appears only when
+    you hover over it. Click one to see it large alongside the park name
+    and the review from that visit, and page through the rest — paging
+    follows whatever the filter has narrowed things to.
 - Optionally pulls a park's photos straight from **Immich** by tag, so they
   don't have to be uploaded into Home Assistant at all — see
   [Photos from Immich](#photos-from-immich).
@@ -193,6 +196,13 @@ display and can still be deleted; only the "Add photos" input goes away.
 — type a comma-separated list of names (default "Kids, Mum, Dad"). Each
 name becomes its own optional 0–10 rating field on the review form, so the
 form always matches your household, not a fixed set of roles.
+
+A park can be visited more than once. Each visit is its own review with its
+own date, ratings, notes and photos: open a park you've been to and press
+**Add another visit** (or **Add visit** on its row), and each visit in the
+park's popup has its own **Edit**. The table, the entity attributes and
+`sensor.last_visited_park` describe the **latest** visit; `our_visit_count`
+says how many there have been.
 
 A review is a **visit date** (defaults to today, but can be back-dated —
 this is what drives "last visited" and the Visited view's sort, not when you

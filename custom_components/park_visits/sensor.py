@@ -148,6 +148,7 @@ class LastVisitedParkSensor(CoordinatorEntity[ParkVisitsCoordinator], SensorEnti
             "our_note": visited.get("our_note", ""),
             "our_photo_count": visited.get("our_photo_count", 0),
             "visit_date": visited.get("visit_date"),
+            "visit_count": visited.get("visit_count", 0),
             "rating": visited.get("rating"),
             "distance_km": visited.get("distance_km"),
             "still_tracked": visited.get("still_tracked"),

@@ -36,6 +36,7 @@ from .const import (
     SERVICE_ATTR_SCENERY_RATING,
     SERVICE_ATTR_TAG_ID,
     SERVICE_ATTR_VISIT_DATE,
+    SERVICE_ATTR_VISIT_ID,
     SERVICE_ATTR_WILDLIFE_RATING,
     SERVICE_ADD_PARK,
     SERVICE_CLEAR_NEXT_PARK,
@@ -65,6 +66,7 @@ from .views import async_delete_photo_files, async_register_views
 PLATFORMS = ["geo_location", "sensor", "button"]
 
 _RATING = vol.All(vol.Coerce(float), vol.Range(min=MIN_OUR_RATING, max=MAX_OUR_RATING))
+_VISIT_ID = vol.All(cv.string, vol.Match(r"^[a-f0-9]{6,32}$"))
 
 RATE_PARK_SCHEMA = vol.Schema(
     {
@@ -86,10 +88,20 @@ RATE_PARK_SCHEMA = vol.Schema(
         vol.Optional(SERVICE_ATTR_LIKED, default=""): cv.string,
         vol.Optional(SERVICE_ATTR_DISLIKED, default=""): cv.string,
         vol.Optional(SERVICE_ATTR_NOTE, default=""): cv.string,
+        # Which visit to write. An id the park doesn't have yet adds a new
+        # visit under it; leaving it out edits the visit on the same date,
+        # or adds one if there isn't one.
+        vol.Optional(SERVICE_ATTR_VISIT_ID): _VISIT_ID,
     }
 )
 
-DELETE_REVIEW_SCHEMA = vol.Schema({vol.Required(SERVICE_ATTR_PLACE_ID): cv.string})
+# Without a visit_id this deletes every visit to the park.
+DELETE_REVIEW_SCHEMA = vol.Schema(
+    {
+        vol.Required(SERVICE_ATTR_PLACE_ID): cv.string,
+        vol.Optional(SERVICE_ATTR_VISIT_ID): _VISIT_ID,
+    }
+)
 
 SET_NEXT_PARK_SCHEMA = vol.Schema({vol.Required(SERVICE_ATTR_PLACE_ID): cv.string})
 
@@ -193,13 +205,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             note=call.data[SERVICE_ATTR_NOTE],
             liked=call.data[SERVICE_ATTR_LIKED],
             disliked=call.data[SERVICE_ATTR_DISLIKED],
+            visit_id=call.data.get(SERVICE_ATTR_VISIT_ID),
         )
 
     async def _async_handle_delete_review(call: ServiceCall) -> None:
         place_id = call.data[SERVICE_ATTR_PLACE_ID]
         # Drop the record first so the photos can't be re-listed mid-delete,
         # then remove the files it pointed at.
-        filenames = await coordinator.async_delete_review(place_id)
+        filenames = await coordinator.async_delete_review(
+            place_id, call.data.get(SERVICE_ATTR_VISIT_ID)
+        )
         await async_delete_photo_files(hass, place_id, filenames)
 
     async def _async_handle_set_next_park(call: ServiceCall) -> None:

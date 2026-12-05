@@ -105,6 +105,19 @@ async def main(target: Path) -> None:
     form.add_field("photo", _png(160, 120, (76, 140, 74)),
                    filename="swing.png", content_type="image/png")
     await client.post("/api/park_visits/upload/park_a", data=form)
+    # A second trip to the same park, with its own review and photo, so the
+    # popup lists two visits and the gallery shows two dates.
+    await client.post("/api/services/park_visits/rate_park", json={
+        "place_id": "park_a",
+        "visit_date": "2026-11-21",
+        "visit_id": "5eed5eed5eed",
+        "person_ratings": {"kids": 10, "mum": 9},
+        "note": "Back for the splash pad — open now it's warmer.",
+    })
+    form = FormData()
+    form.add_field("photo", _png(160, 120, (52, 110, 170)),
+                   filename="splash.png", content_type="image/png")
+    await client.post("/api/park_visits/upload/park_a?visit_id=5eed5eed5eed", data=form)
     await client.post("/api/services/park_visits/set_next_park", json={"place_id": "park_d"})
 
     res = await client.get("/api/states")
